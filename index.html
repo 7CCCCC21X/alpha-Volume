@@ -1397,7 +1397,10 @@
               ? 1
               : (isOwnToken ? r.price : (priceBySym[rewardSym]||0));
             const rewardUsd=rewardAmt*rewardPrice;
-            compCell=`<span class="comp-vol-main" data-vol="${Math.round(r.compVol)}" title="${t('clickCopy')}">${nf0.format(r.compVol)}</span><span class="subl">${fmtShort(r.comp.start)}~${fmtShort(Math.min(now,r.comp.end))}</span>`
+            // 统计区间：进行中 = 开始 ~ 现在；已结束 = 开始 ~ 结束；还没开始 = 计划的开始 ~ 结束
+            //（没开始时如果还写"~ 现在"，会出现结束时间早于开始时间的怪区间）
+            const compTo = now<r.comp.start ? r.comp.end : Math.min(now,r.comp.end);
+            compCell=`<span class="comp-vol-main" data-vol="${Math.round(r.compVol)}" title="${t('clickCopy')}">${nf0.format(r.compVol)}</span><span class="subl">${fmtShort(r.comp.start)}~${fmtShort(compTo)}</span>`
               +`<span class="subl">🎁 ${esc(r.comp.perWinner)} ≈ $${nf2.format(rewardUsd)}</span>`;
           }
         }
