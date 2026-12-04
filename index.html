@@ -8,6 +8,11 @@
 
   <!-- 手机端自动缩小视口，让页面显示更完整 --><script>
   (function(){
+    /* 深色/浅色：在页面绘制前就应用已保存的主题，避免先闪一下另一种配色 */
+    try{
+      var th=localStorage.getItem('theme');
+      if(th==='dark'||th==='light') document.documentElement.classList.add(th);
+    }catch(e){}
     if(/Mobi|Android|iPhone|iPad/i.test(navigator.userAgent)){
       var w=screen.width||window.innerWidth;
       if(w<800){
@@ -531,6 +536,15 @@
   <footer></footer>
 
   <script>
+    /* ---------- 本地存储（浏览器禁用存储或空间已满时不让整页脚本报错） ---------- */
+    const LS = {
+      get(k){ try{ return localStorage.getItem(k); }catch{ return null; } },
+      set(k,v){ try{ localStorage.setItem(k,v); }catch{} },
+      del(k){ try{ localStorage.removeItem(k); }catch{} }
+    };
+    /* HTML 转义：接口返回的代币名、用户输入等写进 innerHTML 前都过一遍 */
+    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
     /* ========== i18n 多语言 ========== */
     const I18N = {
       zh: {
@@ -566,6 +580,8 @@
         notFound: '未找到该代币',
         badRange: '时间范围不合法',
         querying: '查询…',
+        queryFail: '查询失败，请稍后重试',
+        clickCopy: '点击复制',
         rangeTpl: (sym,s,e,vol) => `<strong>${sym}</strong> 在\u00a0<span>${s}</span> ~ <span>${e}</span> 的限价单成交额：<strong>${vol}</strong>`,
         newTag: (d) => `🆕 剩${d}天`,
         futuresTag: '合约',
@@ -641,6 +657,8 @@
         notFound: 'Token not found',
         badRange: 'Invalid time range',
         querying: 'Querying…',
+        queryFail: 'Query failed, please try again',
+        clickCopy: 'Click to copy',
         rangeTpl: (sym,s,e,vol) => `<strong>${sym}</strong> limit order volume from\u00a0<span>${s}</span> to <span>${e}</span>: <strong>${vol}</strong>`,
         newTag: (d) => `🆕 ${d}d left`,
         futuresTag: 'Futures',
@@ -684,7 +702,7 @@
         raNone: 'None'
       }
     };
-    let curLang = localStorage.getItem('lang') || 'zh';
+    let curLang = LS.get('lang')==='en' ? 'en' : 'zh';
     function t(key){ return I18N[curLang][key] || I18N.zh[key] || key; }
 
     function applyI18n(){
@@ -715,6 +733,7 @@
       document.getElementById('thFdv').childNodes[0].textContent = t('thFdv');
       document.getElementById('thVol24h').childNodes[0].textContent = t('thVol24h');
       document.getElementById('thChg').textContent = t('thChg');
+      document.getElementById('thCompVol').textContent = t('thCompVol');
       document.getElementById('langBtn').textContent = t('langBtn');
       document.getElementById('themeBtn').title = t('themeBtn');
       document.getElementById('backTop').title = t('backTop');
@@ -736,6 +755,7 @@
     /* ---------- 常量 & 工具 ---------- */
     const LIST_API='https://www.binance.com/bapi/defi/v1/public/wallet-direct/buw/wallet/cex/alpha/all/token/list';
     const K_API ='https://www.binance.com/bapi/defi/v1/public/alpha-trade/klines';
+    const EXINFO_API='https://www.binance.com/bapi/defi/v1/public/alpha-trade/get-exchange-info';
     const FUTURES_API='https://fapi.binance.com/fapi/v1/exchangeInfo';
     const ASTER_BASE='https://fapi.asterdex.com';
     /* ---------- 交易赛配置（手动维护） ---------- */
@@ -776,7 +796,11 @@
       if(n>=1e3) return '$'+(n/1e3).toFixed(2)+'K';
       return '$'+nf0.format(n);
     }
-    const FAV_KEY='alphaFavs',CONCURRENCY=15;
+    /* 同时进行的 K 线请求数。现在每个代币只发 1 个请求（以前是 2~4 个并行），
+       所以 30 与改动前实际的并发量相当，没有加大对接口的压力 */
+    const FAV_KEY='alphaFavs',CONCURRENCY=30;
+    const REFRESH_MS=300000;   // 自动刷新间隔：5 分钟
+    const DAY_MS=864e5;
 
     /* ✅ 严格 30 天（毫秒） */
     const THIRTY_DAYS = 29*24*60*60*1000;
@@ -791,12 +815,9 @@
       hour:'2-digit',minute:'2-digit',second:'2-digit'
     }).format(new Date(ts)).replace(/\//g,'-');
 
-    const nearest8UTC=()=>{
-      const n=new Date(),b=new Date();
-      b.setHours(8,0,0,0);
-      if(n<b)b.setDate(b.getDate()-1);
-      return b.getTime();
-    };
+    /* 最近一个北京时间 08:00（= UTC 00:00，Alpha 的日切点）。
+       按 UTC 算而不是按访客电脑的本地时间算，这样不在东八区的访客看到的"当天/前一天"区间也是对的 */
+    const nearest8UTC=()=>Math.floor(Date.now()/DAY_MS)*DAY_MS;
 
     const daysLeft = (listingMs)=>{
       if(!listingMs) return 0;
@@ -804,28 +825,80 @@
       return Math.max(0, Math.ceil(delta / 86400000));
     };
 
-    /* ---------- fetch with 10s timeout ---------- */
-    function fetchWithTimeout(url, ms=10000){
+    /* ---------- 网络请求 ----------
+       fetchJson：整个请求（含读取响应体）共用一个超时；超时 / 断网 / HTTP 非 2xx 都会抛错。
+       fetchJsonRetry：失败后稍等再试 1 次，避免偶发的网络抖动把某个币显示成 0。 */
+    const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+    async function fetchJson(url, ms=10000){
       const ctrl=new AbortController();
       const tid=setTimeout(()=>ctrl.abort(),ms);
-      return fetch(url,{signal:ctrl.signal}).finally(()=>clearTimeout(tid));
+      try{
+        const resp=await fetch(url,{signal:ctrl.signal});
+        if(!resp.ok) throw new Error('HTTP '+resp.status);
+        return await resp.json();
+      }finally{
+        clearTimeout(tid);
+      }
+    }
+    async function fetchJsonRetry(url, ms=10000){
+      try{ return await fetchJson(url,ms); }
+      catch{
+        await sleep(300+Math.random()*500);
+        return fetchJson(url,ms);
+      }
     }
 
-    /* ---------- 币安合约列表 ---------- */
+    /* ---------- 币安合约列表（只用来打"合约"标记，不阻塞主数据加载） ---------- */
     let futuresSet = new Set();
     async function fetchFutures(){
       try{
-        const resp = await fetchWithTimeout(FUTURES_API);
-        if(!resp.ok) return;
-        const json = await resp.json();
-        const syms = json.symbols || [];
-        syms.forEach(s=>{
+        const json = await fetchJson(FUTURES_API, 20000);
+        const set = new Set();
+        (json.symbols || []).forEach(s=>{
           if(s.contractType==='PERPETUAL' && s.status==='TRADING'){
-            futuresSet.add(s.baseAsset.toUpperCase());
+            set.add(String(s.baseAsset).toUpperCase());
           }
         });
+        if(set.size){
+          futuresSet = set;
+          if(rows.length) render();   // 列表已经显示出来了：补上"合约"标记
+        }
       }catch(e){
         console.warn('Futures API failed:', e);
+      }
+    }
+    /* 是否有币安合约：合成的合约交易赛行固定为 true，其余按代币符号查合约列表 */
+    const hasFut = r => r.hasFutures===true || futuresSet.has(String(r.symbol||'').toUpperCase());
+
+    /* ---------- Alpha 交易对表 ----------
+       一个代币可能有 USDT / USDC / U 三种计价的交易对，也可能一个都没有（如部分代币化证券）。
+       以前是"先试 USDT，报错再试 USDC"，每次刷新有 1/3 的请求白发，而且只有 U 交易对的币会显示成 0。
+       现在每次刷新先拉一次官方交易对列表（压缩后约 25KB），直接知道每个币该查哪个交易对。
+       pairMap：alphaId -> 首选交易对；null 表示列表没拉到，这时退回逐个尝试。
+       首选规则：可交易（TRADING）的优先，同状态下 USDT > USDC > U。
+       一个可交易的都没有时仍给出一个非交易状态的交易对去查一次：已下架的会查不到 K 线（显示 0），
+       但如果只是临时暂停交易，之前已经成交的量还能照常显示，不会突然变成 0。 */
+    const QUOTES=['USDT','USDC','U'];
+    let pairMap=null;
+    async function fetchPairs(){
+      try{
+        const json=await fetchJsonRetry(EXINFO_API,8000);
+        const syms=json?.data?.symbols;
+        if(!Array.isArray(syms)||!syms.length) throw new Error('empty exchange-info');
+        const best=new Map();   // alphaId -> {rank, symbol}
+        for(const s of syms){
+          const q=QUOTES.indexOf(s.quoteAsset);
+          if(q<0) continue;
+          const rank=q+(s.status==='TRADING' ? 0 : QUOTES.length);
+          const cur=best.get(s.baseAsset);
+          if(!cur||rank<cur.rank) best.set(s.baseAsset,{rank,symbol:s.symbol});
+        }
+        const map=new Map();
+        best.forEach((v,k)=>map.set(k,v.symbol));
+        pairMap=map;
+      }catch(e){
+        console.warn('exchange-info failed:', e);
+        pairMap=null;
       }
     }
 
@@ -881,33 +954,20 @@
     let rows=[],filter='',sortKey='todayQV',sortDir='desc',showNewOnly=false,showFuturesOnly=false,showSecOnly=false,hideSecOnly=false,showCompOnly=false;
     window._boundary=nearest8UTC();
 
+    /* 并发限制器：最多同时跑 n 个任务。任务出错会把错误交还给调用方，不会让整轮刷新卡死 */
     function pLimit(n){
       const q=[];let run=0;
       const next=()=>{if(run>=n||!q.length)return;run++;q.shift()().finally(()=>{run--;next();});};
-      return fn=>new Promise(res=>{q.push(()=>fn().then(res));next();});
+      return fn=>new Promise((res,rej)=>{q.push(()=>Promise.resolve().then(fn).then(res,rej));next();});
     }
     const limit=pLimit(CONCURRENCY);
 
     // ------------------------------
     // ✅ Aster 合约 API（用于 Aster 合约交易赛合成行）
     // ------------------------------
-    async function asterQv(base, sym, start, end, interval='1h'){
-      if(start>=end) return { vol:0, trades:0 };
-      const url=`${base}/fapi/v3/klines?symbol=${encodeURIComponent(sym)}&interval=${interval}&startTime=${start}&endTime=${end}&limit=1500`;
-      try{
-        const data=await fetchWithTimeout(url).then(r=>r.json());
-        if(!Array.isArray(data)) return { vol:0, trades:0 };
-        const vol=data.reduce((s,k)=>s+parseFloat(k?.[7]||0),0);
-        const trades=data.reduce((s,k)=>s+parseInt(k?.[8]||0),0);
-        return { vol, trades };
-      }catch{
-        return { vol:0, trades:0 };
-      }
-    }
     async function asterTicker24h(base, sym){
       try{
-        const url=`${base}/fapi/v3/ticker/24hr?symbol=${encodeURIComponent(sym)}`;
-        const json=await fetchWithTimeout(url).then(r=>r.json());
+        const json=await fetchJson(`${base}/fapi/v3/ticker/24hr?symbol=${encodeURIComponent(sym)}`);
         return {
           price:parseFloat(json?.lastPrice||0),
           vol24h:parseFloat(json?.quoteVolume||0),
@@ -919,29 +979,75 @@
     }
 
     // ------------------------------
-    // ✅ K线成交额：优先 USDT，失败自动 fallback 到 USDC
+    // ✅ K 线
     // ------------------------------
-    async function qvOk(sym, start, end, interval='1h'){
-      if(start>=end) return { ok:true, vol:0, trades:0 };
+    /* 单个交易对的 K 线。
+       返回 {data:[...]} = 成功；{miss:true} = 交易对不存在 / 该时段没有记录；{} = 请求失败（网络、超时、接口异常） */
+    async function fetchKlines(sym, start, end, interval){
       const url=`${K_API}?symbol=${encodeURIComponent(sym)}&interval=${interval}&startTime=${start}&endTime=${end}&limit=1500`;
-      try{
-        const json=await fetchWithTimeout(url).then(r=>r.json());
-
-        const ok =
-          (json?.success !== false) &&
-          (json?.code == null || ['000000','0'].includes(String(json.code)));
-
-        if(!ok) return { ok:false, vol:0, trades:0 };
-
-        const data=json?.data;
-        if(!Array.isArray(data)) return { ok:false, vol:0, trades:0 };
-
-        const vol=data.reduce((s,k)=>s+parseFloat(k?.[7]||0),0);
-        const trades=data.reduce((s,k)=>s+parseInt(k?.[8]||0),0);
-        return { ok:true, vol, trades };
-      }catch{
-        return { ok:false, vol:0, trades:0 };
+      let json;
+      try{ json=await fetchJsonRetry(url); }catch{ return {}; }
+      const code=json?.code==null ? '' : String(json.code);
+      if(json?.success!==false && ['','000000','0'].includes(code)){
+        return Array.isArray(json?.data) ? {data:json.data} : {};
       }
+      // -1121 = Invalid symbol；-1000 "No records found" = 已下架的交易对 / 该时段没有 K 线
+      if(code==='-1121' || (code==='-1000' && /no records/i.test(json?.message||''))) return {miss:true};
+      return {};
+    }
+
+    /* 这一行要查的交易对（按优先级）。空数组 = 确认没有可交易的交易对 */
+    function pairCandidates(row){
+      if(row.qSym) return [row.qSym];                                   // 已确定（或用户直接输入了完整交易对）
+      if(!row.alphaId) return [row.sym,row.symUSDC].filter(Boolean);
+      if(pairMap){
+        const s=pairMap.get(row.alphaId);
+        return s ? [s] : [];
+      }
+      return QUOTES.map(q=>row.alphaId+q);                              // 交易对表不可用：USDT → USDC → U 逐个试
+    }
+
+    /* 取一行在 [start,end] 内的 K 线（end 按 K 线开盘时间闭区间匹配）。
+       返回数组（可能为空）；null = 请求失败 —— 调用方应保留旧值 / 提示失败，而不是当成 0 */
+    async function klinesAuto(row, start, end, interval='1h'){
+      if(start>=end) return [];
+      // ✅ Aster 合成行（合约交易赛）
+      if(row.useAsterApi){
+        const url=`${row.asterBase||ASTER_BASE}/fapi/v3/klines?symbol=${encodeURIComponent(row.asterSymbol||row.sym)}&interval=${interval}&startTime=${start}&endTime=${end}&limit=1500`;
+        try{
+          const json=await fetchJsonRetry(url);
+          return Array.isArray(json) ? json : [];
+        }catch{ return null; }
+      }
+      const cands=pairCandidates(row);
+      for(const sym of cands){
+        const res=await fetchKlines(sym,start,end,interval);
+        if(res.data){
+          if(cands.length>1) row.qSym=sym;   // 记住实际可用的交易对，后面不用再试
+          return res.data;
+        }
+        if(!res.miss) return null;           // 请求失败：不要误切到别的交易对
+      }
+      return [];
+    }
+
+    /* 累加 K 线里开盘时间落在 [from,to) 的成交额 / 笔数 */
+    function sumKlines(kl, from=-Infinity, to=Infinity){
+      let vol=0,trades=0;
+      for(const k of kl){
+        const ot=+k?.[0];                    // 数据异常（不是数组）时得到 NaN，下面的比较不成立，自动跳过
+        if(ot>=from && ot<to){
+          vol+=parseFloat(k?.[7]||0);
+          trades+=parseInt(k?.[8]||0);
+        }
+      }
+      return { vol, trades };
+    }
+
+    /* 区间成交额。null = 请求失败 */
+    async function qvAuto(row, start, end, interval='1h'){
+      const kl=await klinesAuto(row,start,end,interval);
+      return kl ? sumKlines(kl) : null;
     }
 
     /* ✅ 根据区间长度自动选最细的 K 线粒度，保证单次请求内 K 线数 ≤ 1500（避免被截断）。
@@ -953,125 +1059,108 @@
       return '1d';
     }
 
-    async function qvAuto(row, start, end, interval='1h'){
-      // ✅ Aster 合成行（合约交易赛）
-      if(row.useAsterApi){
-        const res = await asterQv(row.asterBase||ASTER_BASE, row.asterSymbol||row.sym, start, end, interval);
-        return { vol:res.vol, trades:res.trades };
-      }
-      const primary = row.qSym || row.sym; // row.sym 默认是 `${alphaId}USDT`
-      let res = await qvOk(primary, start, end, interval);
-      if(res.ok) return { vol:res.vol, trades:res.trades };
-
-      const alt = row.symUSDC || (row.sym && row.sym.endsWith('USDT') ? row.sym.replace(/USDT$/,'USDC') : '');
-      if(!alt || alt===primary) return { vol:0, trades:0 };
-
-      res = await qvOk(alt, start, end, interval);
-      if(res.ok){
-        row.qSym = alt; // 缓存实际可用交易对
-        return { vol:res.vol, trades:res.trades };
-      }
-      return { vol:0, trades:0 };
-    }
-
-    /* 一次性拉取区间内所有 1h K 线（USDT→USDC fallback），本地切片避免多次请求 */
-    async function qvKlinesAuto(row, start, end){
-      if(start>=end) return [];
-      // ✅ Aster 合成行（合约交易赛）
-      if(row.useAsterApi){
-        const url=`${row.asterBase||ASTER_BASE}/fapi/v3/klines?symbol=${encodeURIComponent(row.asterSymbol||row.sym)}&interval=1h&startTime=${start}&endTime=${end}&limit=1500`;
-        try{
-          const json=await fetchWithTimeout(url).then(r=>r.json());
-          return Array.isArray(json) ? json : [];
-        }catch{ return []; }
-      }
-      const fetchSym = async (sym) => {
-        const url=`${K_API}?symbol=${encodeURIComponent(sym)}&interval=1h&startTime=${start}&endTime=${end}&limit=1500`;
-        try{
-          const json=await fetchWithTimeout(url).then(r=>r.json());
-          const ok = (json?.success !== false) && (json?.code == null || ['000000','0'].includes(String(json.code)));
-          if(!ok) return null;
-          const data=json?.data;
-          return Array.isArray(data) ? data : null;
-        }catch{ return null; }
-      };
-      const primary = row.qSym || row.sym;
-      let data = await fetchSym(primary);
-      if(data) return data;
-      const alt = row.symUSDC || (row.sym && row.sym.endsWith('USDT') ? row.sym.replace(/USDT$/,'USDC') : '');
-      if(!alt || alt===primary) return [];
-      data = await fetchSym(alt);
-      if(data){ row.qSym = alt; return data; }
-      return [];
-    }
-
-    /* 公共：按名称/交易对查找代币行 */
+    /* 公共：按名称 / alphaId / 交易对查找代币行 */
     function findRow(sym){
       const lc = sym.toLowerCase();
       let row=rows.find(r=>
         r.symbol.toLowerCase()===lc ||
+        (r.alphaId && r.alphaId.toLowerCase()===lc) ||
         (r.sym && r.sym.toLowerCase()===lc) ||
         (r.symUSDC && r.symUSDC.toLowerCase()===lc) ||
         (r.qSym && r.qSym.toLowerCase()===lc)
       );
       if(!row){
-        const m=sym.match(/_(\d+)/);
-        if(m) row={sym:`${m[1]}USDT`,symUSDC:`${m[1]}USDC`,qSym:null,symbol:sym};
+        // 不在列表里的代币：可以直接输入 ALPHA_123，或完整交易对 ALPHA_123USDC
+        const m=sym.match(/_(\d+)(USDT|USDC|U)?$/i) || sym.match(/_(\d+)/);
+        if(m){
+          const id=`ALPHA_${m[1]}`;
+          row={alphaId:id,sym:`${id}USDT`,symUSDC:`${id}USDC`,qSym:m[2]?id+m[2].toUpperCase():null,symbol:sym};
+        }
       }
       return row||null;
     }
 
-    async function fillQVAll(list,today8,yest8,endTs){
-      let done=0,total=list.length;
+    /* 给 list 里的每一行填"当天 / 前一天"成交额（以及交易赛累计成交额）。
+       prevMap：上一轮的行（key 为 row.sym），某个请求失败时沿用同一统计日的旧值；
+       onRow：每填完一行回调一次（首次加载时用来边拉边显示）。 */
+    async function fillQVAll(list,today8,yest8,endTs,prevMap,onRow){
+      const total=list.length;
+      if(!total) return;
+      let done=0;
+      progressEl.textContent='0%';
       progressEl.style.display='inline-block';
-      await Promise.all(list.map(r=>limit(async()=>{
-        // ✅ Aster 合成行额外刷新 24h 行情（用于填充 price/vol24h/chg）
-        const tickerPromise = r.useAsterApi
-          ? asterTicker24h(r.asterBase||ASTER_BASE, r.asterSymbol||r.sym)
-          : Promise.resolve(null);
-        const [todayRes,prevRes,tickerRes]=await Promise.all([
-          qvAuto(r,today8,endTs),
-          qvAuto(r,yest8,today8-1),
-          tickerPromise
-        ]);
-        if(tickerRes){
-          if(tickerRes.price) r.price=tickerRes.price;
-          if(tickerRes.vol24h) r.vol24h=tickerRes.vol24h;
-          if(!isNaN(tickerRes.chg)) r.chg=tickerRes.chg;
-        }
-        r.todayQV=todayRes.vol; r.prevQV=prevRes.vol;
-        // ✅ 交易赛累计成交额：合成行通过 useAsterApi 自动走 Aster，其它走 Binance Alpha
-        if(r.comp){
-          const now=Date.now();
-          const cStart=r.comp.start, cEnd=r.comp.end;
-          if(now>cStart){
-            // ✅ 自适应粒度：交易赛开始时间可能不是整点（如 SLX 12:30），
-            //    用 1h 会因首根整点 K 线 openTime 早于开始时间而被漏掉导致显示 0。
-            const cEndTs=Math.min(now, cEnd);
-            const compRes=await qvAuto(r, cStart, cEndTs, pickKlineInterval(cStart, cEndTs));
-            r.compVol=compRes.vol; r.compTrades=compRes.trades;
-          } else {
-            r.compVol=0; r.compTrades=0;
+      try{
+        await Promise.all(list.map(r=>limit(async()=>{
+          try{
+            const old=prevMap.get(r.sym);
+            // ✅ Aster 合成行额外刷新 24h 行情（用于填充 price/vol24h/chg）
+            const tickerPromise = r.useAsterApi
+              ? asterTicker24h(r.asterBase||ASTER_BASE, r.asterSymbol||r.sym)
+              : null;
+            // ✅ "前一天 + 当天"一次请求拿回（最多 48 根 1h K 线），本地按 08:00 切开，请求数减半
+            const kl=await klinesAuto(r,yest8,endTs,'1h');
+            if(kl){
+              r.prevQV=sumKlines(kl,yest8,today8).vol;
+              r.todayQV=sumKlines(kl,today8).vol;
+              r.qvDay=today8; r.qvTs=Date.now();
+            }else if(old && old.qvDay===today8){
+              // 请求失败：沿用上一轮的数（仍标记为旧数据，下一轮会再拉）
+              r.prevQV=old.prevQV; r.todayQV=old.todayQV; r.qvDay=old.qvDay; r.qvTs=old.qvTs;
+            }
+            const tickerRes=tickerPromise ? await tickerPromise : null;
+            if(tickerRes){
+              if(tickerRes.price) r.price=tickerRes.price;
+              if(tickerRes.vol24h) r.vol24h=tickerRes.vol24h;
+              if(!isNaN(tickerRes.chg)) r.chg=tickerRes.chg;
+            }
+            // ✅ 交易赛累计成交额：合成行通过 useAsterApi 自动走 Aster，其它走 Binance Alpha
+            if(r.comp){
+              const now=Date.now();
+              const cStart=r.comp.start, cEnd=r.comp.end;
+              if(now<=cStart){
+                r.compVol=0; r.compTrades=0;
+              }else if(old && old.compFinal && old.comp===r.comp){
+                // 交易赛已结束且上一轮已算出最终值：不会再变，直接沿用
+                r.compVol=old.compVol; r.compTrades=old.compTrades; r.compFinal=true;
+              }else{
+                // ✅ 自适应粒度：交易赛开始时间可能不是整点（如 SLX 12:30），
+                //    用 1h 会因首根整点 K 线 openTime 早于开始时间而被漏掉导致显示 0。
+                // ✅ 结束时间减 1ms：接口按"K 线开盘时间 ≤ endTime"匹配，不减的话比赛结束后会多算进结束那一刻开盘的一根 K 线。
+                const cEndTs=Math.min(now, cEnd-1);
+                const compRes=await qvAuto(r, cStart, cEndTs, pickKlineInterval(cStart, cEndTs));
+                if(compRes){
+                  r.compVol=compRes.vol; r.compTrades=compRes.trades;
+                  r.compFinal = now > cEnd+300000;   // 结束 5 分钟后视为最终值
+                }else if(old && old.comp===r.comp && old.compVol!=null){
+                  r.compVol=old.compVol; r.compTrades=old.compTrades;
+                }
+              }
+            }
+          }finally{
+            progressEl.textContent=`${Math.floor(++done/total*100)}%`;
+            if(onRow) onRow();
           }
-        }
-        progressEl.textContent=`${Math.floor(++done/total*100)}%`;
-      })));
-      progressEl.style.display='none';
+        })));
+      }finally{
+        progressEl.style.display='none';
+      }
     }
 
-    const favs=()=>{try{return JSON.parse(localStorage.getItem(FAV_KEY)||'[]');}catch{return [];}};
+    const favs=()=>{try{const f=JSON.parse(LS.get(FAV_KEY)||'[]');return Array.isArray(f)?f:[];}catch{return [];}};
     function toggleFav(sym){
       const f=favs();const i=f.indexOf(sym);
       i>-1?f.splice(i,1):f.push(sym);
-      localStorage.setItem(FAV_KEY,JSON.stringify(f));
+      LS.set(FAV_KEY,JSON.stringify(f));
       showToast(i>-1 ? t('favDel') : t('favAdd'));
       render();
     }
 
     async function fetchList(){
-      const resp=await fetchWithTimeout(LIST_API);
-      if(!resp.ok)throw new Error('LIST_API Error');
-      const {data=[]}=await resp.json();
+      let json;
+      try{ json=await fetchJsonRetry(LIST_API,30000); }
+      catch(e){ console.warn('LIST_API failed:', e); throw new Error('LIST_API Error'); }
+      const data=Array.isArray(json?.data) ? json.data : [];
+      if(!data.length) throw new Error('LIST_API Error');   // 空列表按失败处理，保留页面上已有的数据
 
       const rawList = data
         .filter(t => {
@@ -1102,8 +1191,8 @@
 
           return {
             price:priceN,
-            vol24h:+t.volume24h,
-            chg:+t.percentChange24h,
+            vol24h:+t.volume24h||0,
+            chg:+t.percentChange24h||0,
             symbol:t.symbol,
             icon:t.iconUrl,
 
@@ -1114,7 +1203,7 @@
             sym:`${t.alphaId}USDT`,
             // ✅ USDC 备选交易对
             symUSDC:`${t.alphaId}USDC`,
-            // ✅ 缓存：实际能用的交易对（USDT/USDC）
+            // ✅ 缓存：实际能用的交易对（仅在交易对表拉不到、逐个尝试时才会写入）
             qSym:null,
 
             // ✅ null 表示"还在加载"；0 才是真正的 0
@@ -1130,9 +1219,6 @@
 
             // 代币化证券：按上面的答案，用 stockState + rwaInfo 判断
             isTokenizedSecurity,
-
-            // ✅ 是否上了币安合约
-            hasFutures: futuresSet.has(t.symbol.toUpperCase()),
 
             // ✅ 交易量加成活动截止时间
             mulEnd,
@@ -1166,6 +1252,9 @@
         if(!compSyms.has(key)) return true;   // 非交易赛代币：原样保留
         return best.get(key)===r;             // 交易赛代币：只保留最优那个
       });
+
+      // ✅ 按 24H 交易量从大到小排好：首屏先按这个顺序显示，K 线也按这个顺序拉，热门币最先出数
+      list.sort((a,b)=>(b.vol24h||0)-(a.vol24h||0));
 
       // ✅ 注入合成代币条目（Aster 合约交易赛，数据全部来自 Aster；Logo/FDV 复用基础代币）
       const existingSyms = new Set(list.map(r=>r.symbol.toUpperCase()));
@@ -1224,42 +1313,54 @@
     function updateSortIcons(){
       document.querySelectorAll('th.sortable').forEach(th=>{
         th.classList.remove('asc','desc');
-        if(th.dataset.key===sortKey)th.classList.add(sortDir);
+        if(th.dataset.key===sortKey && !freezeOrder)th.classList.add(sortDir);
       });
     }
 
+    /* 顶栏几个勾选框的筛选条件（表格渲染和"有筛选时只刷新看得到的币种"共用这一套判断） */
+    function passFilters(r){
+      return (!showNewOnly || r.isNew)
+        && (!showFuturesOnly || hasFut(r))
+        && (!showSecOnly || r.isTokenizedSecurity)
+        && (!hideSecOnly || !r.isTokenizedSecurity)
+        && (!showCompOnly || !!r.comp);
+    }
+
+    /* 首次加载、成交额还在陆续返回时为 true：这期间表格保持 24H 交易量的顺序不动，
+       全部拉完再按当前排序排一次，避免行在眼前不停跳动。用户手动点了排序就立即解除。 */
+    let freezeOrder=false;
+
     function render(){
       const favSet=new Set(favs());
+      // 奖励币种的价格表；rows 已按 24H 交易量降序，撞名时取交易量最大的那个
       const priceBySym = {};
-      rows.forEach(r=>{ if(r.symbol) priceBySym[r.symbol.toUpperCase()] = r.price; });
+      rows.forEach(r=>{
+        const k=r.symbol ? r.symbol.toUpperCase() : '';
+        if(k && !(k in priceBySym)) priceBySym[k] = r.price;
+      });
+      const f = filter;
       const filtered=rows.filter(r=>{
-        const f = filter;
         const matched =
           r.symbol.toLowerCase().includes(f) ||
           (r.sym||'').toLowerCase().includes(f) ||
           (r.symUSDC||'').toLowerCase().includes(f) ||
           (r.qSym||'').toLowerCase().includes(f);
-
-        const newOk = !showNewOnly || r.isNew;
-        const futuresOk = !showFuturesOnly || r.hasFutures;
-        const secOk = !showSecOnly || r.isTokenizedSecurity;
-        const hideSecOk = !hideSecOnly || !r.isTokenizedSecurity;
-        const compOk = !showCompOnly || r.comp;
-        return matched && newOk && futuresOk && secOk && hideSecOk && compOk;
+        return matched && passFilters(r);
       });
 
-      const sorted=sortRows(filtered);
+      const sorted=freezeOrder ? filtered : sortRows(filtered);
       const display=[...sorted.filter(x=>favSet.has(x.sym)),...sorted.filter(x=>!favSet.has(x.sym))];
+      const tipPrefix = t('listingTip');
+      const now=Date.now();
 
       tbody.innerHTML=display.map((r,i)=>{
         const left = r.isNew && r.listingTime ? daysLeft(r.listingTime) : 0;
-        const tipPrefix = t('listingTip');
 
         // ✅ 交易赛标记
         let compTag='';
         if(r.comp){
-          const now=Date.now(), c=r.comp;
-          const compTip=t('compTip')(c.topN, c.pool, c.perWinner, fmtFull(c.start), fmtFull(c.end));
+          const c=r.comp;
+          const compTip=esc(t('compTip')(c.topN, c.pool, c.perWinner, fmtFull(c.start), fmtFull(c.end)));
           if(now<c.start){
             compTag=`<span class="tag-comp comp-upcoming" title="${compTip}">${t('compUpcoming')}</span>`;
           } else if(now<=c.end){
@@ -1274,9 +1375,9 @@
 
         // ✅ 交易量加成活动倒计时标记（原理同"30天内上新"：剩X天，到期自动消失；仅对 MUL_END 登记的代币显示，不显示倍数）
         let mulTag='';
-        if(r.mulEnd && Date.now() <= r.mulEnd){
-          const d = Math.max(0, Math.ceil((r.mulEnd - Date.now()) / 86400000));
-          mulTag = `<span class="tag-mul" title="${t('mulTip')(fmtFull(r.mulEnd))}">${t('mulTag')(d)}</span>`;
+        if(r.mulEnd && now <= r.mulEnd){
+          const d = Math.max(0, Math.ceil((r.mulEnd - now) / 86400000));
+          mulTag = `<span class="tag-mul" title="${esc(t('mulTip')(fmtFull(r.mulEnd)))}">${t('mulTag')(d)}</span>`;
         }
 
         // ✅ 交易赛交易量列
@@ -1295,27 +1396,29 @@
               ? 1
               : (isOwnToken ? r.price : (priceBySym[rewardSym]||0));
             const rewardUsd=rewardAmt*rewardPrice;
-            compCell=`<span class="comp-vol-main" data-vol="${Math.round(r.compVol)}" title="点击复制">${nf0.format(r.compVol)}</span><span class="subl">${fmtShort(r.comp.start)}~${fmtShort(Math.min(Date.now(),r.comp.end))}</span>`
-              +`<span class="subl">🎁 ${r.comp.perWinner} ≈ $${nf2.format(rewardUsd)}</span>`;
+            compCell=`<span class="comp-vol-main" data-vol="${Math.round(r.compVol)}" title="${t('clickCopy')}">${nf0.format(r.compVol)}</span><span class="subl">${fmtShort(r.comp.start)}~${fmtShort(Math.min(now,r.comp.end))}</span>`
+              +`<span class="subl">🎁 ${esc(r.comp.perWinner)} ≈ $${nf2.format(rewardUsd)}</span>`;
           }
         }
 
+        // onerror 里先摘掉自己：默认图也加载失败时不会无限重试
         const iconHtml = r.icon
-          ? `<img class="logo" loading="lazy" src="${r.icon}" referrerpolicy="no-referrer" onerror="this.src='https://bin.bnbstatic.com/static/images/common/base-token-default.png'">`
+          ? `<img class="logo" loading="lazy" src="${esc(r.icon)}" referrerpolicy="no-referrer" onerror="this.onerror=null;this.src='https://bin.bnbstatic.com/static/images/common/base-token-default.png'">`
           : '';
+        const isFav=favSet.has(r.sym);
 
         return `
-        <tr data-sym="${r.sym}">
-          <td class="star ${favSet.has(r.sym)?'fav':''}">${favSet.has(r.sym)?'★':'☆'}</td>
+        <tr data-sym="${esc(r.sym)}">
+          <td class="star ${isFav?'fav':''}">${isFav?'★':'☆'}</td>
           <td>${i+1}</td>
           <td title="${r.listingTimeFmt ? (tipPrefix+r.listingTimeFmt) : ''}">
             ${iconHtml}
-            ${r.symbol}
-            ${r.hasFutures ? `<span class="tag-futures">${t('futuresTag')}</span>` : ''}
+            ${esc(r.symbol)}
+            ${hasFut(r) ? `<span class="tag-futures">${t('futuresTag')}</span>` : ''}
             ${r.isNew ? `<span class="tag-new" title="${tipPrefix}${r.listingTimeFmt}">${t('newTag')(left)}</span>` : ''}
             ${mulTag}
             ${compTag}
-            ${r.comp && r.comp.referralUrl ? `<a class="referral-link" href="${r.comp.referralUrl}" target="_blank" rel="noopener noreferrer">${t(r.comp.referralKey||'')||'🎁 手续费减免 · 立即绑定'}</a>` : ''}
+            ${r.comp && r.comp.referralUrl ? `<a class="referral-link" href="${esc(r.comp.referralUrl)}" target="_blank" rel="noopener noreferrer">${t(r.comp.referralKey||'')||'🎁 手续费减免 · 立即绑定'}</a>` : ''}
           </td>
           <td data-col="price">${fmtPrice(r.price)}</td>
           <td data-col="vol24h">${nf0.format(r.vol24h)}</td>
@@ -1330,59 +1433,100 @@
       updateSortIcons();
     }
 
-    async function reloadAll(){
-      refreshBtn.disabled=true;progressEl.textContent='0%';
-      const isFirstLoad=!rows||rows.length===0;
-      if(isFirstLoad) tbody.innerHTML=`<tr><td colspan="9" style="text-align:center;padding:24px">${t('loading')}</td></tr>`;
-      const today8=nearest8UTC(),yest8=today8-864e5,endTs=Date.now();
+    /* 首次加载时边拉边显示：最多每 0.5 秒重画一次 */
+    let renderTimer=0;
+    function renderSoon(){
+      if(renderTimer) return;
+      renderTimer=setTimeout(()=>{ renderTimer=0; render(); },500);
+    }
 
+    /* 表头里的统计区间 & "最后更新时间"：按最近一次加载的数据来写，切换语言时原样重画（不再写成"现在"） */
+    let lastRange=null, lastUpTs=0;
+    function setRangeHeaders(){
+      if(!lastRange) return;
+      const {today8,yest8,endTs}=lastRange;
       thToday.innerHTML=`${t('thTodayLabel')}<span class="subl">(${fmtShort(today8)}&nbsp;~&nbsp;${fmtShort(endTs)})</span>`;
       thPrev.innerHTML =`${t('thPrevLabel')}<span class="subl">(${fmtShort(yest8)}&nbsp;~&nbsp;${fmtShort(today8-1)})</span>`;
+    }
+    function setLastUp(){
+      if(lastUpTs) lastUpEl.textContent=`${t('lastUp')} ${fmtFull(lastUpTs)}`;
+    }
+
+    let reloading=false, lastLoadStart=0;
+    async function reloadAll(){
+      // 上一轮还没结束就不重复发起（定时刷新、切回页面、手动点击可能撞在一起）
+      if(reloading) return;
+      reloading=true; lastLoadStart=Date.now();
+      refreshBtn.disabled=true;
+      const isFirstLoad=rows.length===0;
+      const today8=nearest8UTC(),yest8=today8-DAY_MS,endTs=Date.now();
+      if(isFirstLoad){
+        tbody.innerHTML=`<tr><td colspan="9" style="text-align:center;padding:24px">${t('loading')}</td></tr>`;
+        lastRange={today8,yest8,endTs}; setRangeHeaders();   // 表头的统计区间先写上
+      }
 
       try{
+        // 代币列表和交易对表同时拉
+        const pairsReady=fetchPairs();                   // 失败在它内部处理（退回逐个尝试），不会抛错
         const newRows=await fetchList();
-        const hasFilter=showCompOnly||showNewOnly||showFuturesOnly||showSecOnly||hideSecOnly;
-        if(hasFilter && rows.length>0){
-          // 有筛选时只刷新符合条件的币种，其余复用旧数据
-          const visibleSet=new Set(newRows.filter(r=>{
-            const newOk=!showNewOnly||r.isNew;
-            const futuresOk=!showFuturesOnly||r.hasFutures;
-            const secOk=!showSecOnly||r.isTokenizedSecurity;
-            const hideSecOk=!hideSecOnly||!r.isTokenizedSecurity;
-            const compOk=!showCompOnly||r.comp;
-            return newOk&&futuresOk&&secOk&&hideSecOk&&compOk;
-          }).map(r=>r.symbol));
-          const oldMap=Object.fromEntries(rows.map(r=>[r.symbol,r]));
-          newRows.forEach(r=>{
-            if(!visibleSet.has(r.symbol)&&oldMap[r.symbol]){
-              const o=oldMap[r.symbol];
-              r.todayQV=o.todayQV; r.prevQV=o.prevQV; r.qSym=o.qSym;
-              if(o.compVol!=null){r.compVol=o.compVol; r.compTrades=o.compTrades;}
-              // ✅ 合成代币条目（Aster 数据）没有现成行情，复用旧值
-              if(r.useAsterApi){
-                if(o.price) r.price=o.price;
-                if(o.vol24h) r.vol24h=o.vol24h;
-                if(o.chg!=null) r.chg=o.chg;
-              }
-            }
-          });
-          const toRefresh=newRows.filter(r=>visibleSet.has(r.symbol));
-          await fillQVAll(toRefresh,today8,yest8,endTs);
-        }else{
-          await fillQVAll(newRows,today8,yest8,endTs);
+        const prevMap=new Map(rows.map(r=>[r.sym,r]));   // 用 sym（含 alphaId）做 key，同名代币不会串
+        if(isFirstLoad){
+          // ✅ 首次加载：列表一到就先显示（成交额先是"…"），不等交易对表，也不用等几百个 K 线请求全部回来
+          rows=newRows; freezeOrder=true;
+          render();
         }
-        rows=newRows;
+        await pairsReady;
+        const hasFilter=showCompOnly||showNewOnly||showFuturesOnly||showSecOnly||hideSecOnly;
+        const toRefresh=[];
+        for(const r of newRows){
+          const o=prevMap.get(r.sym);
+          if(o){
+            if(!pairMap) r.qSym=o.qSym;
+            // ✅ 合成代币条目（Aster 数据）没有现成行情，先沿用旧值，拉到新行情再覆盖
+            if(r.useAsterApi){
+              if(o.price) r.price=o.price;
+              if(o.vol24h) r.vol24h=o.vol24h;
+              if(o.chg!=null) r.chg=o.chg;
+            }
+          }
+          // 有筛选时只刷新当前看得到的币种，其余沿用旧数据；
+          // 但旧数据必须是同一个统计日的（跨过 08:00 之后，旧的"当天"其实已经是"前一天"，不能再沿用）
+          if(hasFilter && o && o.qvDay===today8 && !passFilters(r)){
+            r.todayQV=o.todayQV; r.prevQV=o.prevQV; r.qvDay=o.qvDay; r.qvTs=o.qvTs;
+            if(o.comp===r.comp){ r.compVol=o.compVol; r.compTrades=o.compTrades; r.compFinal=o.compFinal; }
+          }else{
+            toRefresh.push(r);
+          }
+        }
+
+        await fillQVAll(toRefresh,today8,yest8,endTs,prevMap,isFirstLoad?renderSoon:null);
+
+        rows=newRows; freezeOrder=false;
+        clearTimeout(renderTimer); renderTimer=0;
+        lastRange={today8,yest8,endTs}; setRangeHeaders();
         render();
-        lastUpEl.textContent=`${t('lastUp')} ${fmtFull(Date.now())}`;
+        lastUpTs=Date.now(); setLastUp();
         window._boundary=today8;
       }catch(e){
         console.error(e);
         const msg=e.message||t('unknownErr');
-        if(isFirstLoad) tbody.innerHTML=`<tr><td colspan="9">${t('failLoad')}${msg}</td></tr>`;
+        if(!rows.length) tbody.innerHTML=`<tr><td colspan="9" style="text-align:center;padding:24px">${esc(t('failLoad')+msg)}</td></tr>`;
         showToast(`${t('failLoad')}${msg}`);
       }finally{
+        if(freezeOrder){
+          freezeOrder=false; clearTimeout(renderTimer); renderTimer=0;
+          if(rows.length) render();
+        }
+        reloading=false;
         refreshBtn.disabled=false;
       }
+    }
+
+    /* 勾选框变化后：现在看得到的行里如果有还没数据、或数据已超过 5 分钟的
+       （之前被筛掉所以没跟着刷新），马上补刷一次，不用等下一个定时点 */
+    function refreshIfStale(){
+      const now=Date.now();
+      if(rows.some(r=>passFilters(r) && (r.todayQV==null || now-(r.qvTs||0)>REFRESH_MS))) reloadAll();
     }
 
     (function initDateInputs(){
@@ -1393,6 +1537,15 @@
       endEl.value =toLocal(now);
     })();
 
+    /* 区间 / 小时查询的"查询中"提示。它和整表刷新的进度共用同一个小徽标，
+       所以正在整表刷新时不去动它（否则查询一结束会把刷新进度也藏掉） */
+    function queryBusy(btn,on){
+      btn.disabled=on;
+      if(reloading) return;
+      if(on) progressEl.textContent=t('querying');
+      progressEl.style.display=on?'inline-block':'none';
+    }
+
     rangeBtn.addEventListener('click',async()=>{
       const sym=tokenEl.value.trim();
       if(!sym){showToast(t('enterSym'));return;}
@@ -1402,15 +1555,18 @@
       const st=new Date(startEl.value).getTime(),et=new Date(endEl.value).getTime();
       if(!st||!et||st>=et){showToast(t('badRange'));return;}
 
-      rangeBtn.disabled=true;progressEl.textContent=t('querying');progressEl.style.display='inline-block';
-      const res=await qvAuto(row,st,et-1,pickKlineInterval(st,et));
-      rangeBtn.disabled=false;progressEl.style.display='none';
+      queryBusy(rangeBtn,true);
+      let res=null;
+      try{ res=await qvAuto(row,st,et-1,pickKlineInterval(st,et)); }
+      finally{ queryBusy(rangeBtn,false); }
+      if(!res){showToast(t('queryFail'));return;}   // 请求失败：提示重试，而不是把结果显示成 0
+
       const avgPerTrade=res.trades>0?(res.vol/res.trades):0;
       const displayLabel = row.symbol||sym;
       // store for lang-switch re-render
       customVolEl.dataset.sym=displayLabel; customVolEl.dataset.st=st; customVolEl.dataset.et=et;
       customVolEl.dataset.vol=res.vol; customVolEl.dataset.trades=res.trades;
-      customVolEl.innerHTML=t('rangeTpl')(displayLabel, fmtFull(st), fmtFull(et), nf0.format(res.vol))
+      customVolEl.innerHTML=t('rangeTpl')(esc(displayLabel), fmtFull(st), fmtFull(et), nf0.format(res.vol))
         + `<br>${t('tradeStats')(nf0.format(res.trades), nf0.format(Math.round(avgPerTrade)))}`;
 
       // 保存到缓存
@@ -1431,44 +1587,24 @@
       const startTs=endTs-hours*3600000;
       const hasPartial=now-endTs>60000; // 超过1分钟才显示当前不完整小时
 
-      hourlyBtn.disabled=true;progressEl.textContent=t('querying');progressEl.style.display='inline-block';
-
       // ✅ 一次性拉取整段区间的 K 线，本地切片分桶
       const rangeEnd = hasPartial ? now : (endTs - 1);
-      const allKlines = [await qvKlinesAuto(row, startTs, rangeEnd)];
-      progressEl.textContent='100%';
+      queryBusy(hourlyBtn,true);
+      let klines=null;
+      try{ klines=await klinesAuto(row,startTs,rangeEnd,'1h'); }
+      finally{ queryBusy(hourlyBtn,false); }
+      if(!klines){showToast(t('queryFail'));return;}
 
       const hourlyData=[];
       for(let i=0;i<hours;i++){
         const hStart=startTs+i*3600000;
-        const hEnd=hStart+3600000-1;
-        let vol=0, trades=0;
-        for(const klines of allKlines){
-          for(const k of klines){
-            const ot=+k[0];
-            if(ot>=hStart && ot<=hEnd){
-              vol += parseFloat(k?.[7]||0);
-              trades += parseInt(k?.[8]||0);
-            }
-          }
-        }
-        hourlyData[i]={start:hStart,end:hEnd,vol,trades};
+        const s=sumKlines(klines,hStart,hStart+3600000);
+        hourlyData[i]={start:hStart,end:hStart+3600000-1,vol:s.vol,trades:s.trades};
       }
       if(hasPartial){
-        let vol=0, trades=0;
-        for(const klines of allKlines){
-          for(const k of klines){
-            const ot=+k[0];
-            if(ot>=endTs){
-              vol += parseFloat(k?.[7]||0);
-              trades += parseInt(k?.[8]||0);
-            }
-          }
-        }
-        hourlyData[hours]={start:endTs,end:now,vol,trades,partial:true};
+        const s=sumKlines(klines,endTs);
+        hourlyData[hours]={start:endTs,end:now,vol:s.vol,trades:s.trades,partial:true};
       }
-
-      hourlyBtn.disabled=false;progressEl.style.display='none';
 
       const totalVol=hourlyData.reduce((s,d)=>s+d.vol,0);
       const totalTrades=hourlyData.reduce((s,d)=>s+d.trades,0);
@@ -1504,7 +1640,7 @@
       const collapsed = hourlyWrap.classList.contains('collapsed');
       const minLabel = collapsed ? t('hourlyExpand') : t('hourlyMinimize');
       const minIcon = collapsed ? '▼' : '▲';
-      hourlyWrap.innerHTML=`<div class="hourly-header"><span class="hourly-title">${t('hourlyTpl')(symbol,hours)}</span><span class="hourly-total">${t('hourlyTotal')(nf0.format(totalVol))}<br><small style="font-weight:normal;color:#888">${t('tradeStats')(nf0.format(totalTrades), nf0.format(totalAvg))}</small></span><span class="hourly-actions"><button type="button" class="hourly-min" id="hourlyMinBtn" title="${minLabel}">${minIcon} ${minLabel}</button></span></div>
+      hourlyWrap.innerHTML=`<div class="hourly-header"><span class="hourly-title">${t('hourlyTpl')(esc(symbol),hours)}</span><span class="hourly-total">${t('hourlyTotal')(nf0.format(totalVol))}<br><small style="font-weight:normal;color:#888">${t('tradeStats')(nf0.format(totalTrades), nf0.format(totalAvg))}</small></span><span class="hourly-actions"><button type="button" class="hourly-min" id="hourlyMinBtn" title="${minLabel}">${minIcon} ${minLabel}</button></span></div>
         <div class="hourly-scroll"><div class="hourly-bar">${hourlyData.map((d,i)=>{
           const h=Math.max(4,Math.round(d.vol/maxVol*maxBarH));
           const cls=hours>1&&d.vol===maxVol?'h-col h-max':hours>1&&d.vol===minVol?'h-col h-min':'h-col';
@@ -1518,8 +1654,8 @@
     }
 
     /* ---------- 区间查询缓存记录 ---------- */
-    function getCache(){try{return JSON.parse(localStorage.getItem(CACHE_KEY)||'[]');}catch{return [];}}
-    function setCache(arr){localStorage.setItem(CACHE_KEY,JSON.stringify(arr));renderCache();}
+    function getCache(){try{const c=JSON.parse(LS.get(CACHE_KEY)||'[]');return Array.isArray(c)?c:[];}catch{return [];}}
+    function setCache(arr){LS.set(CACHE_KEY,JSON.stringify(arr));renderCache();}
     function saveCache(entry){
       const cache=getCache();
       cache.unshift(entry);
@@ -1530,7 +1666,7 @@
       const cache=getCache();cache.splice(idx,1);setCache(cache);
     }
     function clearAllCache(){
-      localStorage.removeItem(CACHE_KEY);renderCache();
+      LS.del(CACHE_KEY);renderCache();
     }
     function loadCache(idx){
       const cache=getCache();
@@ -1538,7 +1674,7 @@
       if(!item)return;
       customVolEl.dataset.sym=item.symbol; customVolEl.dataset.st=item.start; customVolEl.dataset.et=item.end;
       customVolEl.dataset.vol=item.vol; customVolEl.dataset.trades=item.trades||0;
-      customVolEl.innerHTML=t('rangeTpl')(item.symbol, fmtFull(item.start), fmtFull(item.end), nf0.format(item.vol))
+      customVolEl.innerHTML=t('rangeTpl')(esc(item.symbol), fmtFull(item.start), fmtFull(item.end), nf0.format(item.vol))
         + (item.trades ? `<br>${t('tradeStats')(nf0.format(item.trades), nf0.format(Math.round(item.vol/item.trades)))}` : '');
       // 回填输入框，方便微调再查
       tokenEl.value=item.symbol;
@@ -1555,12 +1691,14 @@
       cacheClearAllBtn.textContent=t('cacheClearAll');
       if(!hasData){cacheListEl.style.display='none';return;}
       const open=cacheListEl.style.display==='block';
+      // 按钮文字在这里统一设置：否则第一次查询后按钮虽然"显示"了却没有文字，要刷新页面才看得到
+      cacheToggleBtn.textContent=open?t('cacheHide'):t('cacheTitle');
       if(!open)return;
       cacheListEl.innerHTML=cache.map((c,i)=>{
-        const typeBadge=c.type==='hourly'?`<span style="font-size:.68rem;padding:0 4px;border-radius:4px;background:rgba(37,99,235,.1);color:var(--primary);margin-right:4px">${c.hours||6}h</span>`:'';
+        const typeBadge=c.type==='hourly'?`<span style="font-size:.68rem;padding:0 4px;border-radius:4px;background:rgba(37,99,235,.1);color:var(--primary);margin-right:4px">${parseInt(c.hours)||6}h</span>`:'';
         const timeStr=c.time?`<span style="color:var(--sub);font-size:.72rem;margin-left:6px">${t('cacheTime')} ${fmtFull(c.time)}</span>`:'';
         return `<div class="cache-item">
-          <span class="ci-info" data-idx="${i}">${typeBadge}<strong>${c.symbol}</strong>&nbsp; ${fmtFull(c.start)} ~ ${fmtFull(c.end)}&nbsp; → ${nf0.format(c.vol)}${timeStr}</span>
+          <span class="ci-info" data-idx="${i}">${typeBadge}<strong>${esc(c.symbol)}</strong>&nbsp; ${fmtFull(c.start)} ~ ${fmtFull(c.end)}&nbsp; → ${nf0.format(c.vol)}${timeStr}</span>
           <span class="ci-del" data-delidx="${i}">${t('cacheDel')}</span>
         </div>`;
       }).join('');
@@ -1592,8 +1730,12 @@
       }
     })();
 
+    /* 搜索框：停止输入 120ms 后再重画，避免每敲一个字就重建整张表 */
+    let searchTimer=0;
     document.getElementById('search').addEventListener('input',e=>{
-      filter=e.target.value.trim().toLowerCase();render();
+      filter=e.target.value.trim().toLowerCase();
+      clearTimeout(searchTimer);
+      searchTimer=setTimeout(render,120);
     });
 
     tbody.addEventListener('click',e=>{
@@ -1639,18 +1781,22 @@
 document.querySelectorAll('th.sortable').forEach(th=>{
       th.addEventListener('click',()=>{
         const key=th.dataset.key;
-        sortDir=(sortKey===key&&sortDir==='desc')?'asc':'desc';sortKey=key;render();
+        sortDir=(sortKey===key&&sortDir==='desc')?'asc':'desc';sortKey=key;
+        freezeOrder=false;   // 用户手动排序：不再保持首屏加载时的临时顺序
+        render();
       });
     });
 
     onlyNewEl.addEventListener('change', (e)=>{
       showNewOnly = e.target.checked;
       render();
+      refreshIfStale();
     });
 
     onlyFuturesEl.addEventListener('change', (e)=>{
       showFuturesOnly = e.target.checked;
       render();
+      refreshIfStale();
     });
 
     onlySecEl.addEventListener('change', (e)=>{
@@ -1660,6 +1806,7 @@ document.querySelectorAll('th.sortable').forEach(th=>{
         hideSecOnly = false;
       }
       render();
+      refreshIfStale();
     });
 
     hideSecEl.addEventListener('change', (e)=>{
@@ -1669,12 +1816,14 @@ document.querySelectorAll('th.sortable').forEach(th=>{
         showSecOnly = false;
       }
       render();
+      refreshIfStale();
     });
 
     onlyCompEl.addEventListener('change', (e)=>{
       showCompOnly = e.target.checked;
       thCompVol.style.display = showCompOnly ? '' : 'none';
       render();
+      refreshIfStale();
     });
 
     /* ---------- 数字右对齐（可自定义列） ---------- */
@@ -1686,10 +1835,10 @@ document.querySelectorAll('th.sortable').forEach(th=>{
     const raPanel = document.getElementById('raPanel');
     const raAllBtn = document.getElementById('raAllBtn');
     const raNoneBtn = document.getElementById('raNoneBtn');
-    let raEnabled = localStorage.getItem(RA_KEY)==='1';
+    let raEnabled = LS.get(RA_KEY)==='1';
     let raCols = (()=>{
       try{
-        const v = JSON.parse(localStorage.getItem(RA_COLS_KEY)||'null');
+        const v = JSON.parse(LS.get(RA_COLS_KEY)||'null');
         if(Array.isArray(v)) return new Set(v.filter(c=>RA_NUM_COLS.includes(c)));
       }catch{}
       return new Set(RA_NUM_COLS);
@@ -1706,8 +1855,8 @@ document.querySelectorAll('th.sortable').forEach(th=>{
       raStyleEl.textContent = `${sels}{text-align:right}`;
     }
     function saveRA(){
-      localStorage.setItem(RA_KEY, raEnabled?'1':'0');
-      localStorage.setItem(RA_COLS_KEY, JSON.stringify([...raCols]));
+      LS.set(RA_KEY, raEnabled?'1':'0');
+      LS.set(RA_COLS_KEY, JSON.stringify([...raCols]));
     }
     function syncRAUI(){
       rightAlignEl.checked = raEnabled;
@@ -1753,16 +1902,19 @@ document.querySelectorAll('th.sortable').forEach(th=>{
 
     refreshBtn.addEventListener('click', reloadAll);
 
+    /* 自动刷新：页面可见时每 5 分钟一次（从上一轮开始算，手动刷新后重新计时）。
+       切回页面时，如果已跨过 08:00 或数据已超过 5 分钟，立刻刷新，不用再等下一个定时点。 */
+    const refreshDue=()=>Date.now()-lastLoadStart>=REFRESH_MS;
     document.addEventListener('visibilitychange',()=>{
-      if(document.visibilityState==='visible'&&nearest8UTC()!==window._boundary)reloadAll();
+      if(document.visibilityState!=='visible') return;
+      if(nearest8UTC()!==window._boundary || refreshDue()) reloadAll();
     });
-    setInterval(()=>{if(document.visibilityState==='visible')reloadAll();},300000);
+    setInterval(()=>{
+      if(document.visibilityState==='visible' && refreshDue()) reloadAll();
+    },15000);
 
     /* ---------- 深色模式切换 ---------- */
-    (function initTheme(){
-      const saved=localStorage.getItem('theme');
-      if(saved)document.documentElement.classList.add(saved);
-    })();
+    /* 已保存的主题在 <head> 里就应用了（避免闪烁），这里只负责切换 */
     document.getElementById('themeBtn').addEventListener('click',()=>{
       const root=document.documentElement;
       const isDark=root.classList.contains('dark')||(
@@ -1770,21 +1922,17 @@ document.querySelectorAll('th.sortable').forEach(th=>{
       );
       root.classList.remove('dark','light');
       root.classList.add(isDark?'light':'dark');
-      localStorage.setItem('theme',isDark?'light':'dark');
+      LS.set('theme',isDark?'light':'dark');
     });
 
     /* ---------- 语言切换 ---------- */
     document.getElementById('langBtn').addEventListener('click',()=>{
       curLang = curLang==='zh' ? 'en' : 'zh';
-      localStorage.setItem('lang', curLang);
+      LS.set('lang', curLang);
       applyI18n();
-      // 刷新表头时间 & 表格内容
-      const today8=nearest8UTC(),yest8=today8-864e5,endTs=Date.now();
-      thToday.innerHTML=`${t('thTodayLabel')}<span class="subl">(${fmtShort(today8)}&nbsp;~&nbsp;${fmtShort(endTs)})</span>`;
-      thPrev.innerHTML =`${t('thPrevLabel')}<span class="subl">(${fmtShort(yest8)}&nbsp;~&nbsp;${fmtShort(today8-1)})</span>`;
-      thCompVol.textContent=t('thCompVol');
-      // 刷新 lastUp 时间文案
-      if(lastUpEl.textContent) lastUpEl.textContent=`${t('lastUp')} ${fmtFull(Date.now())}`;
+      // 表头统计区间 & "最后更新时间"：换语言重画，时间仍是数据实际的时间
+      setRangeHeaders();
+      setLastUp();
       // 刷新缓存区文案
       renderCache();
       const cacheOpen=cacheListEl.style.display==='block';
@@ -1793,7 +1941,7 @@ document.querySelectorAll('th.sortable').forEach(th=>{
       // 刷新区间查询结果（如果有内容）
       if(customVolEl.dataset.sym){
         const d=customVolEl.dataset;
-        customVolEl.innerHTML=t('rangeTpl')(d.sym, fmtFull(+d.st), fmtFull(+d.et), nf0.format(+d.vol))
+        customVolEl.innerHTML=t('rangeTpl')(esc(d.sym), fmtFull(+d.st), fmtFull(+d.et), nf0.format(+d.vol))
           + (d.trades>0 ? `<br>${t('tradeStats')(nf0.format(+d.trades), nf0.format(Math.round(+d.vol/+d.trades)))}` : '');
       }
       // 刷新小时图（如果有内容）
@@ -1814,8 +1962,9 @@ document.querySelectorAll('th.sortable').forEach(th=>{
 
     /* ---------- 初始化 ---------- */
     applyI18n();
-    // 先拉合约列表，再加载主数据
-    fetchFutures().then(()=>reloadAll());
+    // 主数据和合约列表同时拉：合约列表只用来打"合约"标记，慢或失败都不耽误表格显示
+    reloadAll();
+    fetchFutures();
   </script>
 </body>
 </html>
